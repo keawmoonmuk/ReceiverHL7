@@ -1,63 +1,91 @@
+# =========================
 # Build results
+# =========================
 bin/
 obj/
+**/bin/
+**/obj/
 
+# =========================
 # User-specific files
+# =========================
 *.user
 *.suo
 *.userosscache
 *.sln.docstates
+*.rsuser
 
-# Visual Studio
+# =========================
+# IDE / Editor
+# =========================
 .vs/
-
-# Rider
 .idea/
+.vscode/
 *.sln.iml
 
-# VS Code
-.vscode/
-
+# =========================
 # OS generated files
+# =========================
 .DS_Store
 Thumbs.db
 
+# =========================
 # Publish outputs
+# =========================
 **/publish/
 
-# HL7 incoming files (do not commit incoming messages)
-incommingHL7/*.hl7
-
-# Log, error, and data folders
-errorHL7/
+# =========================
+# Runtime data folders (Do NOT commit runtime data)
+# =========================
+incomingHL7/
+incommingHL7/
 datasuccess/
+errorHL7/
 deviceData/
 logs/
 
-# Others
-*.7z
-*.cache
-*.pdb
-*.db
-*.log
+# HL7 raw files
+*.hl7
 
-# Test / coverage outputs
+# =========================
+# Logs & local databases
+# =========================
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# =========================
+# Test / coverage
+# =========================
 TestResults/
 coverage/
 *.coverage
 *.coveragexml
 
+# =========================
 # NuGet / packages
+# =========================
 packages/
 *.nupkg
 
-# Local tool manifests / dotnet tools
+# =========================
+# Dotnet tools
+# =========================
 .config/dotnet-tools.json
 .dotnet_tools
 
-# Configuration
-# Do not commit secrets or local development settings
+# =========================
+# Sensitive configuration
+# =========================
 appsettings.Development.json
+appsettings.Local.json
+.env
+.env.*
 
-# Keep appsettings.json tracked if it's intentionally committed; ignore local user overrides
-# e.g. ReceiverHL7Api.csproj.user is already covered by *.user above
+# =========================
+# Misc
+# =========================
+*.7z
+*.cache
+*.pdb
