@@ -25,6 +25,7 @@ namespace Services
         private readonly int _connectionTimeout;
         private readonly int _bufferSize;
         private readonly SemaphoreSlim _connectionSemaphore;
+        private long _receivedMessageCount = 0;
 
         // สร้าง service และอ่านค่าจาก config
         public HL7ReceiverService(ILogger<HL7ReceiverService> logger, HL7ForwarderService forwarder, IConfiguration config)
@@ -51,6 +52,8 @@ namespace Services
                 LogHelper.Info($"Success Folder: {_successFolder}");
                 LogHelper.Info($"Error Folder: {_errorFolder}");
                 LogHelper.Info($"Device Folder: {_deviceFolder}");
+                LogHelper.Info($"Connection Timeout: {_connectionTimeout} ms");
+                LogHelper.Info($"Buffer Size: {_bufferSize} bytes");
             }
 
             // สร้างโฟลเดอร์ทันทีที่เริ่มต้น
@@ -102,6 +105,10 @@ namespace Services
             }
             catch (Exception ex)
             {
+                if (ex is SocketException socketEx && socketEx.SocketErrorCode == SocketError.AddressAlreadyInUse)
+                {
+                    LogHelper.Error($"TCP port {_port} is already in use. Stop the existing ReceiverHL7Api process or change HL7Listener:Port.", ex);
+                }
                 LogHelper.Error("Error in HL7 TCP Listener", ex);
                 _logger.LogError(ex, "Error in HL7 TCP Listener");
             }
@@ -123,16 +130,22 @@ namespace Services
                     
                     var buffer = new byte[_bufferSize];
                     var messageBuilder = new StringBuilder();
+                    int chunkCount = 0;
+                    long totalBytesRead = 0;
 
                     LogHelper.Info($"Handler started for {remoteEndPoint}");
+                    LogHelper.Info($"Socket settings: receiveTimeout={client.ReceiveTimeout} ms, sendTimeout={client.SendTimeout} ms, bufferSize={_bufferSize}");
 
                     while (client.Connected)
                     {
                         int bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length);
                         if (bytesRead == 0) break;
 
+                        chunkCount++;
+                        totalBytesRead += bytesRead;
                         string data = Encoding.ASCII.GetString(buffer, 0, bytesRead);
                         messageBuilder.Append(data);
+                        LogHelper.Debug($"TCP chunk received from {remoteEndPoint}: chunk={chunkCount}, bytes={bytesRead}, bufferedChars={messageBuilder.Length}, totalBytes={totalBytesRead}, preview={PreviewText(data)}");
 
                         // ตรวจสอบว่ามี end marker หรือยัง
                         string message = messageBuilder.ToString();
@@ -144,11 +157,15 @@ namespace Services
                             if (endIndex < message.Length && (message[endIndex] == '\r' || message[endIndex] == '\n')) endIndex++;
 
                             var fullMessage = message.Substring(0, endIndex);
+                            long messageNumber = Interlocked.Increment(ref _receivedMessageCount);
+                            string messageControlId = ExtractMessageControlId(fullMessage);
 
-                            LogHelper.Info($"HL7 message received (bytes: {fullMessage.Length})");
+                            LogHelper.Info($"HL7 message framed from TCP stream: number={messageNumber}, bytes={fullMessage.Length}, controlId={messageControlId}, remainingBufferedChars={message.Length - endIndex}");
+                            LogHelper.Debug($"HL7 framed preview: {PreviewText(fullMessage, 500)}");
 
                             // ดึง device ID จาก MSH segment หรือใช้ IP address
                             string deviceId = ExtractDeviceId(fullMessage) ?? remoteEndPoint;
+                            LogHelper.Info($"Resolved device id: {deviceId}");
                             await ProcessHL7Message(fullMessage, deviceId);
 
                             // ส่ง ACK กลับไปยัง InforwareG
@@ -163,6 +180,7 @@ namespace Services
                         }
                     }
 
+                    LogHelper.Info($"Handler summary for {remoteEndPoint}: chunks={chunkCount}, totalBytes={totalBytesRead}, leftoverBufferedChars={messageBuilder.Length}");
                     LogHelper.ConnectionClosed(remoteEndPoint, "Normal disconnect");
                 }
             }
@@ -193,8 +211,12 @@ namespace Services
                     var hl7Message = ParseHL7Message(rawMessage);
                     string patientId = hl7Message.PatientId ?? "";
                     string displayPatientId = string.IsNullOrEmpty(patientId) ? "(no HN)" : patientId;
+                    string controlId = ExtractMessageControlId(rawMessage);
                     
                     LogHelper.MessageReceived(displayPatientId, hl7Message.PatientName ?? "-", hl7Message.Observations.Count);
+                    LogHelper.Info($"Parsed HL7 summary: controlId={controlId}, type={hl7Message.MessageType}, bed={hl7Message.BedNumber}, location={hl7Message.Location}, observationTime={FormatDateTime(hl7Message.ObservationTime)}, deviceId={deviceId ?? "(none)"}");
+                    LogPatientAndBedDiagnostics(hl7Message);
+                    LogIfMessageLooksIncomplete(rawMessage, hl7Message);
 
                     // Step 2: บันทึกไฟล์ HL7 ลง incoming แยกตามเตียง
                     string timestampForFile = DateTime.Now.ToString("yyyyMMdd_HHmmss");
@@ -283,6 +305,8 @@ namespace Services
                         LogHelper.Info($"HR: {(string.IsNullOrEmpty(hr) ? "(empty)" : hr)}");
                         LogHelper.Info($"SPO2: {(string.IsNullOrEmpty(spo2) ? "(empty)" : spo2)}");
                         LogHelper.Info($"RR: {(string.IsNullOrEmpty(respRate) ? "(empty)" : respRate)}");
+                        LogHelper.Info($"Forwarding context: hn={(string.IsNullOrEmpty(patientId) ? "(empty)" : patientId)}, patientName={(string.IsNullOrEmpty(hl7Message.PatientName) ? "(empty)" : hl7Message.PatientName)}, bed={hl7Message.BedNumber}, timestamp={(string.IsNullOrEmpty(timestamp) ? "(empty)" : timestamp)}");
+                        LogVitalDiagnostics(sys, dias, mean, hr, spo2, pulseRate, respRate);
 
                         // Step 4: ส่งต่อไปยังโรงพยาบาล
                         LogHelper.Separator();
@@ -290,7 +314,8 @@ namespace Services
                         
                         var (success, processedData) = await _forwarder.ForwardToHospital(
                             rawMessage, "", hl7Message.PatientId, sys, dias, hr, spo2, 
-                            hl7Message.PatientName, mean, pulseRate, respRate, venMean, timestamp
+                            hl7Message.PatientName, mean, pulseRate, respRate, venMean, timestamp,
+                            hl7Message.BedNumber, hl7Message.Location
                         );
 
                         // Step 5: บันทึกผลลัพธ์ แยกตามเตียง
@@ -318,7 +343,7 @@ namespace Services
                             }
                             
                             await SaveHL7ToFile(processedData, processedMessage, successBedFolder, customFileName);
-                            LogHelper.Success($"Saved to success folder");
+                            LogHelper.Success($"Saved to success folder: {successBedFolder}\\{customFileName}");
                         }
                         else
                         {
@@ -344,7 +369,7 @@ namespace Services
                             }
                             
                             await SaveHL7ToFile(processedData, processedMessage, errorBedFolder, customFileName);
-                            LogHelper.Warning($"Saved to error folder");
+                            LogHelper.Warning($"Hospital forwarding failed. Saved processed payload to error folder: {errorBedFolder}\\{customFileName}");
                         }
                     }
                     
@@ -494,7 +519,7 @@ namespace Services
         {
             try
             {
-                var lines = hl7Message.Split('\r');
+                var lines = hl7Message.Replace("\u000B", "").Replace("\u001C", "").Split('\r');
                 foreach (var line in lines)
                 {
                     if (line.StartsWith("MSH"))
@@ -516,6 +541,131 @@ namespace Services
         }
 
         // ค้นหาและรวม vital signs จากไฟล์ที่มี PatientId เดียวกัน
+        private string ExtractMessageControlId(string hl7Message)
+        {
+            try
+            {
+                var lines = hl7Message.Replace("\u000B", "").Replace("\u001C", "").Split('\r');
+                foreach (var line in lines)
+                {
+                    if (!line.StartsWith("MSH")) continue;
+                    var segments = line.Split('|');
+                    return segments.Length > 9 && !string.IsNullOrWhiteSpace(segments[9])
+                        ? segments[9].Trim()
+                        : "(missing)";
+                }
+            }
+            catch (Exception ex)
+            {
+                LogHelper.Warning($"Error extracting message control id: {ex.Message}");
+            }
+
+            return "(missing)";
+        }
+
+        private void LogIfMessageLooksIncomplete(string rawMessage, HL7Message parsedMessage)
+        {
+            var cleaned = rawMessage.Replace("\u000B", "").Replace("\u001C", "").TrimStart('\r', '\n');
+            if (!cleaned.StartsWith("MSH|"))
+            {
+                LogHelper.Warning($"HL7 message does not start with MSH. This may be a partial TCP chunk. Preview={PreviewText(cleaned, 300)}");
+            }
+
+            if (string.IsNullOrWhiteSpace(parsedMessage.PatientId))
+            {
+                LogHelper.Warning("HL7 message has empty PatientId/HN (PID-3). Hospital API may reject or ignore this payload.");
+            }
+
+            if (parsedMessage.Observations.Count == 0)
+            {
+                LogHelper.Warning("HL7 message has no OBX observations.");
+            }
+        }
+
+        private void LogPatientAndBedDiagnostics(HL7Message message)
+        {
+            using (LogHelper.BeginIndent())
+            {
+                string hn = message.PatientId?.Trim() ?? "";
+                string location = message.Location?.Trim() ?? "";
+
+                LogHelper.Info("Patient/bed diagnostics:");
+                LogHelper.Info($"HN value: {(string.IsNullOrWhiteSpace(hn) ? "(empty)" : hn)}");
+                LogHelper.Info($"HN length: {hn.Length}");
+                LogHelper.Info($"Source bed number: {(message.BedNumber > 0 ? message.BedNumber.ToString() : "(not detected)")}");
+                LogHelper.Info($"Source PV1 location: {(string.IsNullOrWhiteSpace(location) ? "(empty)" : location)}");
+
+                if (string.IsNullOrWhiteSpace(hn))
+                {
+                    LogHelper.Warning("Diagnostic: PID-3/HN is empty. Hospital may reject the request or accept it but not display patient data.");
+                }
+                else if (hn.Length < 7)
+                {
+                    LogHelper.Warning($"Diagnostic: HN '{hn}' has {hn.Length} digits. If the hospital master/admission expects 7 digits, this can make the data accepted by API but not shown.");
+                }
+
+                if (message.BedNumber <= 0)
+                {
+                    LogHelper.Warning("Diagnostic: Bed number could not be parsed from PV1-3. Bed mapping on hospital side may fail.");
+                }
+            }
+        }
+
+        private void LogVitalDiagnostics(string sys, string dias, string mean, string hr, string spo2, string pulseRate, string respRate)
+        {
+            var missing = new List<string>();
+            if (string.IsNullOrWhiteSpace(sys)) missing.Add("SYS");
+            if (string.IsNullOrWhiteSpace(dias)) missing.Add("DIAS");
+            if (string.IsNullOrWhiteSpace(mean)) missing.Add("MEAN");
+            if (string.IsNullOrWhiteSpace(hr)) missing.Add("HR");
+            if (string.IsNullOrWhiteSpace(spo2)) missing.Add("SPO2");
+            if (string.IsNullOrWhiteSpace(pulseRate)) missing.Add("PULSE");
+            if (string.IsNullOrWhiteSpace(respRate)) missing.Add("RR");
+
+            using (LogHelper.BeginIndent())
+            {
+                LogHelper.Info($"Vital diagnostics: missingCount={missing.Count}, missingFields={(missing.Count == 0 ? "(none)" : string.Join(", ", missing))}");
+
+                if (missing.Count == 7)
+                {
+                    LogHelper.Warning("Diagnostic: All mapped vital fields are empty. Hospital API is likely to reject this payload or store nothing useful.");
+                }
+                else
+                {
+                    if (string.IsNullOrWhiteSpace(sys) || string.IsNullOrWhiteSpace(dias) || string.IsNullOrWhiteSpace(mean))
+                    {
+                        LogHelper.Warning("Diagnostic: One or more NIBP values are empty. Some hospital views may require complete SYS/DIAS/MEAN to display blood pressure.");
+                    }
+
+                    if (string.IsNullOrWhiteSpace(spo2))
+                    {
+                        LogHelper.Warning("Diagnostic: SpO2 is empty. If the hospital display requires SpO2, the record may be hidden or partially shown.");
+                    }
+
+                    if (string.IsNullOrWhiteSpace(hr) && string.IsNullOrWhiteSpace(pulseRate))
+                    {
+                        LogHelper.Warning("Diagnostic: Both HR and pulse rate are empty. This is a high-risk payload for hospital validation.");
+                    }
+                }
+            }
+        }
+
+        private string FormatDateTime(DateTime value)
+        {
+            return value == DateTime.MinValue ? "(empty)" : value.ToString("yyyy-MM-dd HH:mm:ss");
+        }
+
+        private string PreviewText(string value, int maxLength = 250)
+        {
+            if (string.IsNullOrEmpty(value)) return "(empty)";
+            var normalized = value
+                .Replace("\u000B", "<VT>")
+                .Replace("\u001C", "<FS>")
+                .Replace("\r", "\\r")
+                .Replace("\n", "\\n");
+            return normalized.Length <= maxLength ? normalized : normalized.Substring(0, maxLength) + "...";
+        }
+
         private (string sys, string dias, string mean, string hr, string spo2, string pulseRate, string respRate) 
             AggregateVitalSignsFromRelatedFiles(
                 string patientId, 
